@@ -174,7 +174,7 @@ func SearchModels(q string) []RadioModel {
 	// Non-empty query: filter the model list
 	q = strings.ToLower(q)
 	models := getModelList()
-	var out []RadioModel
+	out := []RadioModel{}
 	for _, m := range models {
 		if strings.Contains(strings.ToLower(m.Manufacturer), q) ||
 			strings.Contains(strings.ToLower(m.Model), q) {

@@ -376,31 +376,21 @@
             {/if}
           </div>
 
-          <!-- Serial port -->
+          <!-- Serial port or network address (rigctld -r accepts host:port) -->
           <div class="flex items-center gap-2">
             <label class="w-field-xs flex-shrink-0 text-fg-label text-2xs" for="hamlib-device">Port</label>
-            {#if serialPorts.length > 0}
-              <select
-                id="hamlib-device"
-                class="flex-1"
-                value={profile.hamlib_device || ""}
-                on:change={(e) => dispatch("fieldchange", { key: "hamlib_device", value: e.currentTarget.value })}
-              >
-                <option value="">— select port —</option>
-                {#each serialPorts as p}
-                  <option value={p}>{p}</option>
-                {/each}
-              </select>
-            {:else}
-              <input
-                id="hamlib-device"
-                type="text"
-                class="flex-1"
-                value={profile.hamlib_device || ""}
-                placeholder="e.g. /dev/ttyUSB0 or COM3"
-                on:change={(e) => dispatch("fieldchange", { key: "hamlib_device", value: e.currentTarget.value })}
-              />
-            {/if}
+            <input
+              id="hamlib-device"
+              type="text"
+              class="flex-1"
+              list="hamlib-ports"
+              value={profile.hamlib_device || ""}
+              placeholder="/dev/ttyUSB0, COM3 or 192.168.1.50:4532"
+              on:change={(e) => dispatch("fieldchange", { key: "hamlib_device", value: e.currentTarget.value })}
+            />
+            <datalist id="hamlib-ports">
+              {#each serialPorts as p}<option value={p} />{/each}
+            </datalist>
           </div>
 
           <!-- Baud rate -->
