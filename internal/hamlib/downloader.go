@@ -182,12 +182,12 @@ func ListSerialPorts() []string {
 	case "windows":
 		return listWindowsCOMPorts()
 	default:
-		return nil
+		return []string{}
 	}
 }
 
 func listPortsGlob(patterns []string) []string {
-	var ports []string
+	ports := []string{}
 	seen := map[string]bool{}
 	for _, pattern := range patterns {
 		matches, _ := filepath.Glob(pattern)
