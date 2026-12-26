@@ -399,14 +399,16 @@ func buildArgs(cfg config.Profile) []string {
 		args = append(args, "-T", cfg.HamlibHost)
 	}
 
-	// Parity.
-	if cfg.HamlibParity != "" && cfg.HamlibParity != "none" {
-		args = append(args, "-P", cfg.HamlibParity)
+	// Parity and stop bits have no short option: rigctld's -P is the PTT type and
+	// -S the response separator. Hamlib's parity names are case-sensitive.
+	switch cfg.HamlibParity {
+	case "odd":
+		args = append(args, "--set-conf=serial_parity=Odd")
+	case "even":
+		args = append(args, "--set-conf=serial_parity=Even")
 	}
-
-	// Stop bits.
 	if cfg.HamlibStopBits > 0 {
-		args = append(args, "-S", strconv.Itoa(cfg.HamlibStopBits))
+		args = append(args, "--set-conf=stop_bits="+strconv.Itoa(cfg.HamlibStopBits))
 	}
 
 	// Handshake (mapped to set-conf).
