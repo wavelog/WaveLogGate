@@ -399,24 +399,26 @@ func buildArgs(cfg config.Profile) []string {
 		args = append(args, "-T", cfg.HamlibHost)
 	}
 
-	// Parity and stop bits have no short option: rigctld's -P is the PTT type and
-	// -S the response separator. Hamlib's parity names are case-sensitive.
-	switch cfg.HamlibParity {
-	case "odd":
-		args = append(args, "--set-conf=serial_parity=Odd")
-	case "even":
-		args = append(args, "--set-conf=serial_parity=Even")
-	}
-	if cfg.HamlibStopBits > 0 {
-		args = append(args, "--set-conf=stop_bits="+strconv.Itoa(cfg.HamlibStopBits))
-	}
+	// Serial framing has no short option: rigctld's -P is the PTT type and -S the
+	// response separator. Parity names are case-sensitive. Skipped for network
+	// addresses (host:port): nothing to configure, and hamlib <= 4.5 exits with
+	// "Config parameter error" when the rig has no serial port.
+	if !strings.Contains(cfg.HamlibDevice, ":") {
+		switch cfg.HamlibParity {
+		case "odd":
+			args = append(args, "--set-conf=serial_parity=Odd")
+		case "even":
+			args = append(args, "--set-conf=serial_parity=Even")
+		}
+		if cfg.HamlibStopBits > 0 {
+			args = append(args, "--set-conf=stop_bits="+strconv.Itoa(cfg.HamlibStopBits))
+		}
 
-	// Handshake (mapped to set-conf).
-	switch cfg.HamlibHandshake {
-	case "rtscts":
-		args = append(args, "--set-conf=rts_state=ON,cts_state=ON")
-	case "xonxoff":
-		args = append(args, "--set-conf=xon_xoff=1")
+		// Handshake (mapped to set-conf). XON/XOFF sends nothing: hamlib has no
+		// xon_xoff token, the old flag was a no-op or made rigctld exit.
+		if cfg.HamlibHandshake == "rtscts" {
+			args = append(args, "--set-conf=rts_state=ON,cts_state=ON")
+		}
 	}
 
 	return args
