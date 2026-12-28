@@ -337,6 +337,7 @@ var allModels = []RadioModel{
 	{3076, "Icom", "IC-R8600"},
 	{3080, "Icom", "IC-7760"},
 	{3085, "Icom", "IC-905"},
+	{3094, "Icom", "IC-7300MK2"},
 
 	// Elecraft
 	{401, "Elecraft", "K2"},
