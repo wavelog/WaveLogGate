@@ -26,6 +26,7 @@ import (
 	"waveloggate/internal/startmenu"
 	"waveloggate/internal/udp"
 	"waveloggate/internal/wavelog"
+	"waveloggate/internal/winpos"
 	"waveloggate/internal/ws"
 )
 
@@ -67,6 +68,9 @@ func (a *App) startup(ctx context.Context) {
 		cfg = config.Default()
 	}
 	a.cfg = cfg
+
+	// Runs before the frontend has loaded, i.e. while the window is still hidden.
+	a.restoreWindow()
 
 	profile := cfg.ActiveProfile()
 
@@ -287,6 +291,37 @@ func (a *App) startup(ctx context.Context) {
 	}
 }
 
+// restoreWindow puts the window back where it was closed, if enabled.
+func (a *App) restoreWindow() {
+	if !a.cfg.RememberWindow || a.cfg.Window == nil {
+		return
+	}
+	if err := winpos.Set(*a.cfg.Window); err != nil {
+		debug.Log("[WINDOW] restore failed: %v", err)
+		return
+	}
+	if a.cfg.Window.Maximized {
+		wailsruntime.WindowMaximise(a.ctx)
+	}
+}
+
+// beforeClose is called by Wails when the user closes the window. The window
+// still exists at this point; in shutdown it is already destroyed.
+// Returning false lets the application close.
+func (a *App) beforeClose(_ context.Context) bool {
+	if !a.cfg.RememberWindow {
+		return false
+	}
+	placement, err := winpos.Get()
+	if err != nil {
+		debug.Log("[WINDOW] save failed: %v", err)
+		return false
+	}
+	a.cfg.Window = placement
+	_ = config.Save(a.cfg)
+	return false
+}
+
 // shutdown is called by Wails when the application closes.
 func (a *App) shutdown(ctx context.Context) {
 	if a.wsHub != nil {
@@ -397,6 +432,8 @@ func (a *App) SaveConfig(cfg config.Config) config.Config {
 	cfg.UDPEmitPort = a.cfg.UDPEmitPort
 	cfg.UDPEmitHost = a.cfg.UDPEmitHost
 	cfg.NotifyEnabled = a.cfg.NotifyEnabled
+	cfg.RememberWindow = a.cfg.RememberWindow
+	cfg.Window = a.cfg.Window
 	a.cfg = cfg
 	_ = config.Save(cfg)
 
@@ -531,6 +568,7 @@ type UDPStatus struct {
 	EmitPort       int    `json:"emitPort"`
 	EmitHost       string `json:"emitHost"`
 	NotifyEnabled  bool   `json:"notifyEnabled"`
+	RememberWindow bool   `json:"rememberWindow"`
 }
 
 // GetUDPStatus returns the current UDP server status.
@@ -544,6 +582,7 @@ func (a *App) GetUDPStatus() UDPStatus {
 		EmitPort:       a.cfg.UDPEmitPort,
 		EmitHost:       a.cfg.UDPEmitHost,
 		NotifyEnabled:  a.cfg.NotifyEnabled,
+		RememberWindow: a.cfg.RememberWindow,
 	}
 }
 
@@ -626,7 +665,7 @@ func (a *App) RotatorPark() {
 }
 
 // SaveAdvanced saves global (non-profile) settings.
-func (a *App) SaveAdvanced(udpEnabled bool, udpPort int, minimapEnabled bool, emitEnabled bool, emitPort int, emitHost string, notifyEnabled bool) error {
+func (a *App) SaveAdvanced(udpEnabled bool, udpPort int, minimapEnabled bool, emitEnabled bool, emitPort int, emitHost string, notifyEnabled bool, rememberWindow bool) error {
 	if udpEnabled && emitEnabled && udpPort == emitPort {
 		return fmt.Errorf("emit port must differ from the listener port (%d)", udpPort)
 	}
@@ -637,6 +676,7 @@ func (a *App) SaveAdvanced(udpEnabled bool, udpPort int, minimapEnabled bool, em
 	a.cfg.UDPEmitPort = emitPort
 	a.cfg.UDPEmitHost = emitHost
 	a.cfg.NotifyEnabled = notifyEnabled
+	a.cfg.RememberWindow = rememberWindow
 	_ = config.Save(a.cfg)
 
 	wailsruntime.EventsEmit(a.ctx, "advanced:changed", map[string]interface{}{

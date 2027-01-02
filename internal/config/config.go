@@ -50,6 +50,16 @@ type Profile struct {
 	HamlibHandshake string `json:"hamlib_handshake"`
 }
 
+// WindowPlacement is the saved position and size of the main window in physical
+// pixels, as reported by the operating system.
+type WindowPlacement struct {
+	X         int  `json:"x"`
+	Y         int  `json:"y"`
+	Width     int  `json:"width"`
+	Height    int  `json:"height"`
+	Maximized bool `json:"maximized"`
+}
+
 // Config is the root configuration object.
 type Config struct {
 	Version        int       `json:"version"`
@@ -62,7 +72,11 @@ type Config struct {
 	UDPEmitPort    int       `json:"udp_emit_port"`
 	UDPEmitHost    string    `json:"udp_emit_host"`
 	NotifyEnabled  bool      `json:"notify_enabled"`
+	RememberWindow bool      `json:"remember_window"`
 	Profiles       []Profile `json:"profiles"`
+
+	// Window is the placement at last close; nil until saved for the first time.
+	Window *WindowPlacement `json:"window,omitempty"`
 }
 
 func defaultProfile() Profile {
@@ -90,7 +104,7 @@ func defaultProfile() Profile {
 
 func Default() Config {
 	return Config{
-		Version:        9,
+		Version:        10,
 		Profile:        0,
 		ProfileNames:   []string{"Profile 1", "Profile 2"},
 		UDPEnabled:     true,
@@ -100,6 +114,7 @@ func Default() Config {
 		UDPEmitPort:    2334,
 		UDPEmitHost:    "127.0.0.1",
 		NotifyEnabled:  false,
+		RememberWindow: false,
 		Profiles:       []Profile{defaultProfile(), defaultProfile()},
 	}
 }
@@ -152,7 +167,7 @@ func Save(cfg Config) error {
 	return os.WriteFile(path, data, 0644)
 }
 
-// migrate ensures the config matches version 9 schema.
+// migrate ensures the config matches version 10 schema.
 func migrate(cfg Config) Config {
 	// Ensure at least 2 profiles exist.
 	for len(cfg.Profiles) < 2 {
@@ -198,6 +213,10 @@ func migrate(cfg Config) Config {
 	if cfg.Version < 9 {
 		cfg.Version = 9
 		// HamlibMaxPower defaults to 0 = auto (ask the rig via power2mW).
+	}
+	if cfg.Version < 10 {
+		cfg.Version = 10
+		// RememberWindow defaults to false — already zero value.
 	}
 	return cfg
 }

@@ -62,10 +62,17 @@
     ? (minimapEnabled ? MINI_MAP : MINI_ROT)
     : MINI_BASE;
 
+  // On Windows, WindowSetSize already keeps the top-left corner, and Get/SetPosition
+  // use different origins there: the round trip would shift the window on
+  // secondary monitors.
+  const isWindows = navigator.userAgent.includes("Windows");
+
   async function setWindowSizeAnchored(width, height) {
+    // Wails handles calls concurrently; awaiting here also lets a preceding
+    // WindowSetMinSize take effect before the resize.
     const pos = await WindowGetPosition();
     WindowSetSize(width, height);
-    WindowSetPosition(pos.x, pos.y);
+    if (!isWindows) WindowSetPosition(pos.x, pos.y);
   }
 
   // Re-apply window size when height changes while in mini mode

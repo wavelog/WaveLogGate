@@ -4,6 +4,9 @@
 
   const dispatch = createEventDispatcher();
 
+  // Saving the window placement is only implemented for Windows so far.
+  const isWindows = navigator.userAgent.includes("Windows");
+
   let advUdpEnabled = true;
   let advUdpPort = 2333;
   let advNotifyEnabled = false;
@@ -11,6 +14,7 @@
   let advEmitEnabled = false;
   let advEmitPort = 2334;
   let advEmitHost = "127.0.0.1";
+  let advRememberWindow = false;
   let advStatus = "";
 
   $: portClash = advUdpEnabled && advEmitEnabled && advUdpPort === advEmitPort;
@@ -24,11 +28,12 @@
     advEmitEnabled = status.emitEnabled;
     advEmitPort = status.emitPort;
     advEmitHost = status.emitHost;
+    advRememberWindow = status.rememberWindow;
   });
 
   async function save() {
     try {
-      await SaveAdvanced(advUdpEnabled, advUdpPort, advMinimapEnabled, advEmitEnabled, advEmitPort, advEmitHost, advNotifyEnabled);
+      await SaveAdvanced(advUdpEnabled, advUdpPort, advMinimapEnabled, advEmitEnabled, advEmitPort, advEmitHost, advNotifyEnabled, advRememberWindow);
       advStatus = "Saved ✓";
       setTimeout(() => {
         advStatus = "";
@@ -118,6 +123,14 @@
         Show polar map in Mini-Mode
       </label>
     </div>
+    {#if isWindows}
+      <div class="flex items-center gap-1.5 mb-1">
+        <label>
+          <input type="checkbox" bind:checked={advRememberWindow} />
+          Remember window position and size
+        </label>
+      </div>
+    {/if}
 
     {#if advStatus}
       <div class="alert mt-2 {advStatus.startsWith('Error') ? 'alert-danger' : 'alert-success'}">{advStatus}</div>
