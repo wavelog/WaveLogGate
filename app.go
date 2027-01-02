@@ -330,14 +330,15 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.qsySrv != nil {
 		a.qsySrv.Shutdown(ctx)
 	}
+	// Close the rigctld connection before stopping rigctld itself.
+	if a.poller != nil {
+		a.poller.Stop()
+	}
 	if a.hamlibMgr != nil {
 		a.hamlibMgr.Stop()
 	}
 	if a.udpSrv != nil {
 		a.udpSrv.Stop()
-	}
-	if a.poller != nil {
-		a.poller.Stop()
 	}
 	if a.rotator != nil {
 		a.rotator.Stop()

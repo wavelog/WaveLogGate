@@ -3,6 +3,7 @@ package radio
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"sync"
 	"time"
@@ -39,9 +40,13 @@ func NewPoller(cfg *config.Profile, wlClient *wavelog.Client, onStatus StatusCal
 // UpdateConfig updates the profile and radio client.
 func (p *Poller) UpdateConfig(cfg *config.Profile) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	old := p.client
 	p.cfg = cfg
 	p.client = buildClient(cfg)
+	p.mu.Unlock()
+
+	// Outside the lock: closing waits for the command in progress.
+	closeClient(old)
 }
 
 // Start begins polling in a background goroutine.
@@ -67,10 +72,21 @@ func (p *Poller) Start(ctx context.Context) {
 	}()
 }
 
-// Stop stops the poller.
+// Stop stops the poller and closes the radio connection.
 func (p *Poller) Stop() {
 	if p.cancel != nil {
 		p.cancel()
+	}
+	p.mu.Lock()
+	client := p.client
+	p.mu.Unlock()
+	closeClient(client)
+}
+
+// closeClient releases a client that holds a connection open (hamlib).
+func closeClient(client RadioClient) {
+	if c, ok := client.(io.Closer); ok {
+		_ = c.Close()
 	}
 }
 
