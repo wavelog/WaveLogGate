@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"waveloggate/internal/debug"
@@ -225,10 +227,18 @@ func extractXMLRPCArray(data []byte) []string {
 
 // ─── Hamlib ───────────────────────────────────────────────────────────────────
 
-// HamlibClient implements RadioClient via TCP against rigctld.
+// HamlibClient implements RadioClient via TCP against rigctld. It keeps one
+// connection open, reuses it for every command and redials after an error.
 type HamlibClient struct {
 	host string
 	port string
+
+	// mu serialises all traffic, so a reply is always read by the goroutine
+	// that sent the command. It also guards the sub-band cache below.
+	mu     sync.Mutex
+	conn   net.Conn
+	reader *bufio.Reader // lives as long as conn; nil conn means not connected
+	closed bool
 
 	// Sub-band freq/mode cache for IC-9700 SAT mode.
 	// Reading Sub freq/band requires a VFO swap which toggles the radio display.
@@ -254,81 +264,178 @@ func NewHamlib(host, port string, readPower bool, maxPower float64) *HamlibClien
 	}
 }
 
-func (c *HamlibClient) sendCmd(cmd string) (string, error) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(c.host, c.port), 3*time.Second)
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(3 * time.Second)) //nolint:errcheck
-
-	if _, err := fmt.Fprint(conn, cmd); err != nil {
-		return "", err
-	}
-
-	reader := bufio.NewReader(conn)
-	line, readErr := reader.ReadString('\n')
-	line = strings.TrimSpace(line)
-
-	if strings.HasPrefix(line, "RPRT") {
-		return "", fmt.Errorf("hamlib error: %s", line)
-	}
-	if readErr != nil && line == "" {
-		return "", readErr
-	}
-	return line, nil
-}
-
 // rigCmd is a command together with the number of response lines rigctld sends
 // back for it. The count is not uniform: a set answers with a single "RPRT 0",
 // while a get answers with its values and no status line at all — `f` returns
 // one line, but `m` returns mode then passband and `s` returns the flag then
-// the split VFO. sendCmds has to know the count up front, or the replies drift
-// out of step with the commands for the rest of the connection.
+// the split VFO. A failed get answers with a single RPRT line instead. The
+// count has to be known up front, or the replies drift out of step with the
+// commands for the rest of the connection.
 type rigCmd struct {
 	cmd   string
-	lines int
+	lines int  // 0 = read until the RPRT line
+	read  bool // changes nothing on the rig, so it is safe to send twice
 }
 
-// sendCmds sends multiple commands over a single TCP connection and returns the
-// trimmed response lines for each. Use this for VFO-swap sequences that must
-// not interleave with other commands.
-func (c *HamlibClient) sendCmds(cmds ...rigCmd) ([][]string, error) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(c.host, c.port), 3*time.Second)
+const hamlibTimeout = 3 * time.Second
+
+var errHamlibClosed = errors.New("hamlib client closed")
+
+// Close closes the connection to rigctld, after any command in progress has
+// finished. The client cannot be used afterwards.
+func (c *HamlibClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	c.disconnect()
+	return nil
+}
+
+func (c *HamlibClient) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+// disconnect drops the connection. Caller holds c.mu.
+func (c *HamlibClient) disconnect() {
+	if c.conn != nil {
+		c.conn.Close()
+		c.conn, c.reader = nil, nil
+	}
+}
+
+// connect makes sure there is a usable connection and reports whether it is one
+// that was already open. Caller holds c.mu.
+func (c *HamlibClient) connect() (reused bool, err error) {
+	if c.closed {
+		return false, errHamlibClosed
+	}
+	if c.conn != nil {
+		// An idle connection must have nothing to read. Data here is a reply
+		// nobody asked for, and EOF means rigctld has gone away. Finding that
+		// out before writing lets even a set command go to a fresh connection.
+		c.conn.SetReadDeadline(time.Now().Add(time.Millisecond)) //nolint:errcheck
+		_, err := c.reader.Peek(1)
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return true, nil
+		}
+		debug.Log("[hamlib] reconnecting: idle connection closed or sent unexpected data (err=%v)", err)
+		c.disconnect()
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(c.host, c.port), hamlibTimeout)
+	if err != nil {
+		return false, err
+	}
+	c.conn, c.reader = conn, bufio.NewReader(conn)
+	return false, nil
+}
+
+// roundTrip sends one command on the open connection and returns its trimmed
+// reply lines. Any failure drops the connection: a late reply would otherwise
+// be read as the answer to the next command. Caller holds c.mu.
+func (c *HamlibClient) roundTrip(rc rigCmd) ([]string, error) {
+	if c.conn == nil {
+		return nil, errors.New("hamlib connection dropped")
+	}
+	c.conn.SetDeadline(time.Now().Add(hamlibTimeout)) //nolint:errcheck
+
+	if _, err := fmt.Fprint(c.conn, rc.cmd); err != nil {
+		c.disconnect()
+		return nil, err
+	}
+
+	var lines []string
+	for rc.lines == 0 || len(lines) < rc.lines {
+		line, err := c.reader.ReadString('\n')
+		if err != nil {
+			c.disconnect()
+			return lines, err
+		}
+		line = strings.TrimSpace(line)
+		lines = append(lines, line)
+		if strings.HasPrefix(line, "RPRT") {
+			break
+		}
+	}
+	if c.reader.Buffered() > 0 {
+		debug.Log("[hamlib] unexpected data after reply to %q, dropping connection", rc.cmd)
+		c.disconnect()
+	}
+	return lines, nil
+}
+
+// exchange is roundTrip plus connection handling. A read that finds the reused
+// connection dead is retried once on a fresh one. A set is never resent, as it
+// may already have reached the radio. Nor is anything retried after a timeout:
+// rigctld is there but slow, and asking again would only double the wait.
+// Caller holds c.mu.
+func (c *HamlibClient) exchange(rc rigCmd) ([]string, error) {
+	reused, err := c.connect()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(3 * time.Second)) //nolint:errcheck
+	lines, err := c.roundTrip(rc)
+	var netErr net.Error
+	if err != nil && reused && rc.read && !(errors.As(err, &netErr) && netErr.Timeout()) {
+		debug.Log("[hamlib] retrying %q on a new connection: %v", rc.cmd, err)
+		return c.exchange(rc) // the new connection is not "reused": no loop
+	}
+	return lines, err
+}
 
-	reader := bufio.NewReader(conn)
+// sendCmd sends one command and returns the first line of its reply.
+func (c *HamlibClient) sendCmd(rc rigCmd) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	lines, err := c.exchange(rc)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(lines[0], "RPRT") {
+		return "", fmt.Errorf("hamlib error: %s", lines[0])
+	}
+	return lines[0], nil
+}
+
+// sendCmds runs a sequence on a single connection and returns the reply lines
+// of each command. It stops at the first I/O error: nothing is resent and
+// nothing later in the sequence is sent. Caller holds c.mu.
+func (c *HamlibClient) sendCmds(cmds ...rigCmd) ([][]string, error) {
+	if _, err := c.connect(); err != nil {
+		return nil, err
+	}
 	responses := make([][]string, 0, len(cmds))
 	for _, rc := range cmds {
-		if _, err := fmt.Fprint(conn, rc.cmd); err != nil {
+		lines, err := c.roundTrip(rc)
+		if err != nil {
 			return responses, err
-		}
-		lines := make([]string, 0, rc.lines)
-		for i := 0; i < rc.lines; i++ {
-			line, readErr := reader.ReadString('\n')
-			line = strings.TrimSpace(line)
-			lines = append(lines, line)
-			// A get that fails answers with one RPRT line in place of its
-			// values, so a multi-line command can come back short. Stop here
-			// rather than consuming the next command's reply.
-			if strings.HasPrefix(line, "RPRT") || readErr != nil {
-				break
-			}
 		}
 		responses = append(responses, lines)
 	}
 	return responses, nil
 }
 
+// swapVFO runs a sequence that starts with `V Sub` and ends with `V Main`. If
+// it breaks off, V Main is sent on a new connection so the rig is not left on
+// the Sub band. Selecting a VFO twice is harmless. Caller holds c.mu.
+func (c *HamlibClient) swapVFO(cmds ...rigCmd) ([][]string, error) {
+	resps, err := c.sendCmds(cmds...)
+	if err != nil {
+		if _, restoreErr := c.exchange(cmds[len(cmds)-1]); restoreErr != nil {
+			debug.Log("[hamlib] could not switch back to Main VFO: %v", restoreErr)
+		}
+	}
+	return resps, err
+}
+
 // isSatMode returns true if the rig reports SAT mode active (IC-9700 style).
 // Returns false for rigs that do not support SAT mode (e.g. IC-7300 returns
 // a hamlib error for the unknown function).
 func (c *HamlibClient) isSatMode() bool {
-	resp, err := c.sendCmd("u SATMODE\n")
+	resp, err := c.sendCmd(rigCmd{"u SATMODE\n", 1, true})
 	active := err == nil && strings.TrimSpace(resp) == "1"
 	debug.Log("[hamlib] SAT mode probe: resp=%q err=%v active=%v", resp, err, active)
 	return active
@@ -347,6 +454,9 @@ func (c *HamlibClient) isSatMode() bool {
 // because both of its consumers need the uplink one specifically: power2mW
 // answers from per-band, per-mode tables, and wavelog logs the TX mode.
 func (c *HamlibClient) readSubVFO() (float64, string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if time.Since(c.subFreqAt) < c.subFreqTTL && c.subFreqAt != (time.Time{}) {
 		debug.Log("[hamlib] SAT sub-band (cached): %.0f Hz %s", c.subFreq, c.subMode)
 		return c.subFreq, c.subMode, nil
@@ -356,11 +466,11 @@ func (c *HamlibClient) readSubVFO() (float64, string, error) {
 	// f      → <frequency>
 	// m      → <mode> then <passband>
 	// V Main → RPRT 0
-	resps, err := c.sendCmds(
-		rigCmd{"V Sub\n", 1},
-		rigCmd{"f\n", 1},
-		rigCmd{"m\n", 2},
-		rigCmd{"V Main\n", 1},
+	resps, err := c.swapVFO(
+		rigCmd{"V Sub\n", 1, false},
+		rigCmd{"f\n", 1, true},
+		rigCmd{"m\n", 2, true},
+		rigCmd{"V Main\n", 1, false},
 	)
 	if err != nil {
 		return 0, "", err
@@ -389,16 +499,18 @@ func (c *HamlibClient) readSubVFO() (float64, string, error) {
 }
 
 // setSubVFOFreq sets the Sub-band frequency by temporarily switching the
-// active VFO to Sub and back to Main within a single connection.
+// active VFO to Sub and back to Main with nothing else in between.
 // Used for IC-9700 SAT mode where Sub = uplink (TX).
 func (c *HamlibClient) setSubVFOFreq(hz int64) error {
 	// V Sub       → RPRT 0
 	// F <hz>      → RPRT 0
 	// V Main      → RPRT 0
-	resps, err := c.sendCmds(
-		rigCmd{"V Sub\n", 1},
-		rigCmd{fmt.Sprintf("F %d\n", hz), 1},
-		rigCmd{"V Main\n", 1},
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	resps, err := c.swapVFO(
+		rigCmd{"V Sub\n", 1, false},
+		rigCmd{fmt.Sprintf("F %d\n", hz), 1, false},
+		rigCmd{"V Main\n", 1, false},
 	)
 	if err != nil {
 		return err
@@ -433,7 +545,7 @@ func (c *HamlibClient) readPowerWatts(freqHz float64, mode string) float64 {
 		return 0
 	}
 
-	resp, err := c.sendCmd("l RFPOWER\n")
+	resp, err := c.sendCmd(rigCmd{"l RFPOWER\n", 1, true})
 	if err != nil {
 		debug.Log("[hamlib] RFPOWER read failed: %v", err)
 		return 0
@@ -461,7 +573,7 @@ func (c *HamlibClient) readPowerWatts(freqHz float64, mode string) float64 {
 	// backend asked about a receive-only frequency (an IC-7300 hears
 	// 0.03–74 MHz but transmits on the ham bands only). Both are answered by
 	// setting Max Power, which skips this call entirely.
-	mwResp, err := c.sendCmd(fmt.Sprintf("\\power2mW %.6f %.0f %s\n", level, freqHz, mode))
+	mwResp, err := c.sendCmd(rigCmd{fmt.Sprintf("\\power2mW %.6f %.0f %s\n", level, freqHz, mode), 1, true})
 	if err != nil {
 		debug.Log("[hamlib] power2mW failed at %.0f Hz; set Max Power to report power here: %v", freqHz, err)
 		return 0
@@ -497,13 +609,13 @@ func roundWatts(w float64) float64 {
 func (c *HamlibClient) GetStatus() (RigStatus, error) {
 	var s RigStatus
 
-	freqStr, err := c.sendCmd("f\n")
+	freqStr, err := c.sendCmd(rigCmd{"f\n", 1, true})
 	if err != nil {
 		return s, err
 	}
 	s.FreqA, _ = strconv.ParseFloat(freqStr, 64)
 
-	modeStr, err := c.sendCmd("m\n")
+	modeStr, err := c.sendCmd(rigCmd{"m\n", 2, true})
 	if err != nil {
 		return s, err
 	}
@@ -524,12 +636,12 @@ func (c *HamlibClient) GetStatus() (RigStatus, error) {
 		}
 	} else {
 		// Normal hamlib split (IC-7300 style VFO-A/B or IC-9700 simplex/split).
-		splitStr, _ := c.sendCmd("s\n")
+		splitStr, _ := c.sendCmd(rigCmd{"s\n", 2, true})
 		s.Split = strings.TrimSpace(splitStr) == "1"
 		if s.Split {
-			freqBStr, _ := c.sendCmd("i\n")
+			freqBStr, _ := c.sendCmd(rigCmd{"i\n", 1, true})
 			s.FreqB, _ = strconv.ParseFloat(strings.TrimSpace(freqBStr), 64)
-			modeBStr, _ := c.sendCmd("x\n")
+			modeBStr, _ := c.sendCmd(rigCmd{"x\n", 2, true})
 			s.ModeB = strings.TrimSpace(modeBStr)
 		}
 	}
@@ -538,6 +650,10 @@ func (c *HamlibClient) GetStatus() (RigStatus, error) {
 		s.Power = c.readPowerWatts(freq, mode)
 	}
 
+	// Closed half way through: the fields read after that are blank, not real.
+	if c.isClosed() {
+		return RigStatus{}, errHamlibClosed
+	}
 	return s, nil
 }
 
@@ -566,22 +682,21 @@ func txForPower(s RigStatus) (freq float64, mode string, ok bool) {
 }
 
 func (c *HamlibClient) SetFreqMode(hz int64, mode string) error {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(c.host, c.port), 3*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(3 * time.Second)) //nolint:errcheck
-
-	if _, err := fmt.Fprintf(conn, "F %d\n", hz); err != nil {
-		return err
-	}
+	cmds := []rigCmd{{fmt.Sprintf("F %d\n", hz), 1, false}}
 	if mode != "" {
-		if _, err := fmt.Fprintf(conn, "M %s -1\n", mode); err != nil {
-			return err
+		cmds = append(cmds, rigCmd{fmt.Sprintf("M %s -1\n", mode), 1, false})
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// The replies must be consumed. A rejection is only logged, not returned.
+	resps, err := c.sendCmds(cmds...)
+	for i, r := range resps {
+		if r[0] != "RPRT 0" {
+			debug.Log("[hamlib] %q rejected: %s", cmds[i].cmd, r[0])
 		}
 	}
-	return nil
+	return err
 }
 
 func (c *HamlibClient) SetTxFreq(hz int64) error {
@@ -590,36 +705,23 @@ func (c *HamlibClient) SetTxFreq(hz int64) error {
 	if c.isSatMode() {
 		return c.setSubVFOFreq(hz)
 	}
-	_, err := c.sendCmd(fmt.Sprintf("I %d\n", hz))
+	_, err := c.sendCmd(rigCmd{fmt.Sprintf("I %d\n", hz), 1, false})
 	return err
 }
 
 func (c *HamlibClient) GetModes() ([]string, error) {
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(c.host, c.port), 3*time.Second)
-	if err != nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// The mode list is followed by an RPRT line.
+	lines, err := c.exchange(rigCmd{"M ? 0\n", 0, true})
+	if err != nil && len(lines) == 0 {
 		return nil, err
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(3 * time.Second)) //nolint:errcheck
-
-	if _, err := fmt.Fprint(conn, "M ? 0\n"); err != nil {
-		return nil, err
-	}
-
-	reader := bufio.NewReader(conn)
 	var modes []string
-	for {
-		line, err := reader.ReadString('\n')
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "RPRT") {
-			break
-		}
-		if line != "" {
-			parts := strings.Fields(line)
-			modes = append(modes, parts...)
-		}
-		if err != nil {
-			break
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "RPRT") {
+			modes = append(modes, strings.Fields(line)...)
 		}
 	}
 	return modes, nil
